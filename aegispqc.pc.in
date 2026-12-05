@@ -6,5 +6,6 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 Name: AegisPQC
 Description: Hybrid Post-Quantum Cryptography & Session Layer Library
 Version: @PROJECT_VERSION@
+Requires: @AEGIS_PC_REQUIRES@
 Libs: -L${libdir} -laegispqc_core
 Cflags: -I${includedir}

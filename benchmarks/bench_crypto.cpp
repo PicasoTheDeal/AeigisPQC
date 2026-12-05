@@ -87,33 +87,76 @@ void print_row(std::string_view name, const MetricResult& m) {
 
 } // namespace bench
 
+struct level_case {
+    aegis::security_level level;
+    std::string_view label;
+};
+
 int main() {
     std::cout << "                         AEGIS-PQC PERFORMANCE BENCHMARK                           \n";
-    aegis::policy::crypto_agility_engine agility(aegis::security_level::nist_level_3);
-    auto kem = agility.create_kem_engine();
-    auto sig = agility.create_signature_engine();
 
-    // 1. Hybrid KEM (X25519 + ML-KEM-768)
-    bench::print_header("1. Hybrid KEM Operations (NIST Level 3)");
-    auto keypair = kem->generate_keypair();
-    auto enc_res = kem->encapsulate(keypair.public_key);
+    const level_case levels[] = {
+        {aegis::security_level::nist_level_1, "NIST Level 1"},
+        {aegis::security_level::nist_level_3, "NIST Level 3"},
+        {aegis::security_level::nist_level_5, "NIST Level 5"},
+    };
 
-    bench::print_row("Keypair Generation", bench::measure([&]() { return kem->generate_keypair(); }, 500));
-    bench::print_row("Encapsulation", bench::measure([&]() { return kem->encapsulate(keypair.public_key); }, 500));
-    bench::print_row("Decapsulation", bench::measure([&]() { return kem->decapsulate(enc_res.ciphertext, keypair.secret_key); }, 500));
+    for (const auto& lc : levels) {
+        aegis::policy::crypto_agility_engine agility(lc.level);
+        auto kem = agility.create_kem_engine();
+        auto sig = agility.create_signature_engine();
 
-    // 2. ML-DSA Signatures
-    bench::print_header("2. Digital Signature Operations (ML-DSA-65)");
-    auto sig_keys = sig->generate_keypair();
-    const std::vector<uint8_t> payload(256, 0x42);
-    auto signature = sig->sign(payload, sig_keys.secret_key);
+        std::cout << "\n=== " << lc.label << " : " << agility.suite().name << " ===\n";
 
-    bench::print_row("Keypair Generation", bench::measure([&]() { return sig->generate_keypair(); }, 200));
-    bench::print_row("Payload Signing (256 B)", bench::measure([&]() { return sig->sign(payload, sig_keys.secret_key); }, 500));
-    bench::print_row("Signature Verification", bench::measure([&]() { return sig->verify(payload, signature, sig_keys.public_key); }, 500));
+        // 1. Hybrid KEM
+        bench::print_header("1. Hybrid KEM Operations");
+        auto keypair = kem->generate_keypair();
+        auto enc_res = kem->encapsulate(keypair.public_key);
 
-    // 3. Symmetric AEAD (AES-256-GCM Throughput)
-    bench::print_header("3. AEAD Record Layer (AES-256-GCM)");
+        bench::print_row("Keypair Generation", bench::measure([&]() { return kem->generate_keypair(); }, 500));
+        bench::print_row("Encapsulation", bench::measure([&]() { return kem->encapsulate(keypair.public_key); }, 500));
+        bench::print_row("Decapsulation", bench::measure([&]() { return kem->decapsulate(enc_res.ciphertext, keypair.secret_key); }, 500));
+
+        // 2. ML-DSA Signatures
+        bench::print_header("2. Digital Signature Operations (ML-DSA)");
+        auto sig_keys = sig->generate_keypair();
+        const std::vector<uint8_t> payload(256, 0x42);
+        auto signature = sig->sign(payload, sig_keys.secret_key);
+
+        bench::print_row("Keypair Generation", bench::measure([&]() { return sig->generate_keypair(); }, 200));
+        bench::print_row("Payload Signing (256 B)", bench::measure([&]() { return sig->sign(payload, sig_keys.secret_key); }, 500));
+        bench::print_row("Signature Verification", bench::measure([&]() { return sig->verify(payload, signature, sig_keys.public_key); }, 500));
+
+        // 3. End-to-End Session Handshake Latency (identities created outside the timed loop)
+        bench::print_header("3. Full Mutual Handshake (3 messages)");
+        aegis::session::aegis_session alice_id(aegis::session::role::initiator, lc.level);
+        aegis::session::aegis_session bob_id(aegis::session::role::responder, lc.level);
+        alice_id.initialize_identity();
+        bob_id.initialize_identity();
+        const auto alice_keys = alice_id.export_identity_keypair();
+        const auto bob_keys = bob_id.export_identity_keypair();
+
+        size_t wire_bytes = 0;
+        bench::print_row("E2E Handshake Exchange", bench::measure([&]() {
+            aegis::session::aegis_session alice(aegis::session::role::initiator, lc.level);
+            aegis::session::aegis_session bob(aegis::session::role::responder, lc.level);
+            alice.load_identity(alice_keys);
+            bob.load_identity(bob_keys);
+            alice.trust_peer_identity(bob_keys.public_key);
+            bob.trust_peer_identity(alice_keys.public_key);
+
+            auto ch = alice.create_client_hello();
+            auto sh = bob.process_client_hello(ch);
+            auto cf = alice.process_server_hello(sh);
+            bob.process_client_finished(cf);
+            wire_bytes = ch.size() + sh.size() + cf.size();
+            return wire_bytes;
+        }, 100, 10));
+        std::cout << "\n  --> Handshake bytes on the wire: " << wire_bytes << " B\n";
+    }
+
+    // 4. Symmetric AEAD (AES-256-GCM Throughput)
+    bench::print_header("4. AEAD Record Layer (AES-256-GCM)");
     const std::vector<uint8_t> key(32, 0x01);
     const std::vector<uint8_t> aad(16, 0x02);
     const std::vector<uint8_t> msg_1k(1024, 0xAA);
@@ -129,24 +172,6 @@ int main() {
     double mb_s_64k = ((64.0 * 1024.0) / (1024.0 * 1024.0)) / (aead_64k.mean_us / 1'000'000.0);
     std::cout << "\n  --> Throughput (1 KB) : " << std::fixed << std::setprecision(2) << mb_s_1k << " MB/s\n";
     std::cout << "  --> Throughput (64 KB): " << std::fixed << std::setprecision(2) << mb_s_64k << " MB/s\n";
-
-    // 4. End-to-End Session Handshake Latency
-    bench::print_header("4. Full Session Handshake Latency");
-    bench::print_row("E2E Handshake Exchange", bench::measure([&]() {
-        aegis::session::aegis_session alice(aegis::security_level::nist_level_3);
-        aegis::session::aegis_session bob(aegis::security_level::nist_level_3);
-
-        alice.initialize_identity();
-        bob.initialize_identity();
-
-        auto pub_bundle = alice.export_public_key_bundle();
-        auto sig_pub = alice.export_sig_public_key();
-        auto sig_bytes = alice.sign_payload(pub_bundle);
-
-        auto enc_sec = bob.process_peer_bundle(pub_bundle, sig_bytes, sig_pub);
-        alice.finalize_handshake(enc_sec.ciphertext);
-        return true;
-    }, 200));
 
     return 0;
 }

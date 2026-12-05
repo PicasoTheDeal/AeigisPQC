@@ -6,9 +6,9 @@
 #include <span>
 #include <limits>
 #include <new>
+#include <stdexcept>
 #include <openssl/evp.h>
 #include <openssl/crypto.h>
-#include <oqs/oqs.h>
 
 namespace aegis {
 
@@ -41,6 +41,12 @@ struct secure_allocator {
 
 using secure_vector = std::vector<uint8_t, secure_allocator<uint8_t>>;
 
+// wipe a secure_vector right now instead of waiting for its destructor
+inline void wipe(secure_vector& v) noexcept {
+    if (!v.empty()) OPENSSL_cleanse(v.data(), v.size());
+    v.clear();
+}
+
 enum class security_level {
     nist_level_1,
     nist_level_3,
@@ -57,10 +63,26 @@ struct encapsulated_secret {
     secure_vector shared_secret; // Automatically zeroized on destruction
 };
 
+// thrown when authentication fails: bad signature, unpinned peer, finished mismatch,
+// aead tag mismatch, replayed record. always fatal for the session (fail closed)
+class security_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// classical + post-quantum key sizes (bytes)
 constexpr size_t x25519_pub_len = 32;
 constexpr size_t x25519_priv_len = 32;
+constexpr size_t x448_pub_len = 56;
+constexpr size_t x448_priv_len = 56;
+constexpr size_t p256_pub_len = 65;    // uncompressed point 0x04 || x || y
+constexpr size_t p256_scalar_len = 32;
+constexpr size_t p384_pub_len = 97;
+constexpr size_t p384_scalar_len = 48;
+constexpr size_t mlkem512_pub_len = 800;
 constexpr size_t mlkem768_pub_len = 1184;
 constexpr size_t mlkem768_priv_len = 2400;
+constexpr size_t mlkem1024_pub_len = 1568;
 
 template <typename T, void (*FreeFunc)(T*)>
 struct raii_deleter {
@@ -71,7 +93,6 @@ struct raii_deleter {
 
 using evp_pkey_ctx_ptr = std::unique_ptr<EVP_PKEY_CTX, raii_deleter<EVP_PKEY_CTX, EVP_PKEY_CTX_free>>;
 using evp_pkey_ptr = std::unique_ptr<EVP_PKEY, raii_deleter<EVP_PKEY, EVP_PKEY_free>>;
-using oqs_kem_ptr = std::unique_ptr<OQS_KEM, raii_deleter<OQS_KEM, OQS_KEM_free>>;
-using oqs_sig_ptr = std::unique_ptr<OQS_SIG, raii_deleter<OQS_SIG, OQS_SIG_free>>;
+using evp_md_ctx_ptr = std::unique_ptr<EVP_MD_CTX, raii_deleter<EVP_MD_CTX, EVP_MD_CTX_free>>;
 
 } // namespace aegis
